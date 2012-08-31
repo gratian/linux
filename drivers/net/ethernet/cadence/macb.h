@@ -1166,6 +1166,8 @@ struct ethtool_rx_fs_list {
 	unsigned int count;
 };
 
+struct gpio_desc;
+
 struct macb {
 	void __iomem		*regs;
 	bool			native_io;
@@ -1201,6 +1203,8 @@ struct macb {
 	struct mii_bus		*mii_bus;
 	struct phylink		*phylink;
 	struct phylink_config	phylink_config;
+	struct gpio_desc	*gpiospeed_1000;
+	struct gpio_desc	*gpiospeed_100;
 
 	u32			caps;
 	unsigned int		dma_burst_length;
