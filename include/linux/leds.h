@@ -155,6 +155,7 @@ struct led_classdev {
 	/* LEDs that have private triggers have this set */
 	struct led_hw_trigger_type	*trigger_type;
 #endif
+	u8			inverted;
 
 #ifdef CONFIG_LEDS_BRIGHTNESS_HW_CHANGED
 	int			 brightness_hw_changed;
