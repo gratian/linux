@@ -12,6 +12,21 @@
 		spi1 = &spi1;
 	};
 
+	leds {
+		compatible = "gpio-leds";
+		wlan1 {
+			/* green */
+			label = "nilrt:wifi:primary";
+			gpios = <&gpio 55 0>;
+		};
+
+		wlan2 {
+			/* red */
+			label = "nilrt:wifi:secondary";
+			gpios = <&gpio 56 0>;
+		};
+	};
+
 	amba@0 {
 		adc: adc@f8007100 {
 			xlnx,channels {
@@ -154,6 +169,7 @@
 		reg = <0x0>;
 		/* Interrupt pin is connected from PL pin to FPGA IRQ 3 */
 		interrupts = <0 32 4>;
+		smsc,disable-energy-detect;
 	};
 };
 
