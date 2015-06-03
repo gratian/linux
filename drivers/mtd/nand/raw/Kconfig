@@ -457,6 +457,13 @@ config MTD_NAND_CADENCE
 	  Enable the driver for NAND flash on platforms using a Cadence NAND
 	  controller.
 
+config MTD_NAND_PL353
+	tristate "ARM Pl353 NAND flash driver"
+	depends on ARM
+	select PL353_SMC
+	help
+	  This enables access to the NAND flash device on PL353 SMC controller.
+
 comment "Misc"
 
 config MTD_SM_COMMON
