@@ -1496,6 +1496,7 @@ dtb-$(CONFIG_ARCH_ZYNQ) += \
 	zynq-zybo-z7.dtb \
 	ni-793x.dtb \
 	ni-dosequis.dtb \
+	ni-elvisriocm.dtb \
 	ni-myrio.dtb \
 	ni-roborio.dtb \
 	ni-sbrio-9607.dtb \
