@@ -14,3 +14,5 @@ obj-$(CONFIG_HT16K33)		+= ht16k33.o
 obj-$(CONFIG_PARPORT_PANEL)	+= panel.o
 obj-$(CONFIG_LCD2S)		+= lcd2s.o
 obj-$(CONFIG_SH1107)		+= sh1107.o
+obj-$(CONFIG_OEL9M1027)		+= oel9m1027.o
+oel9m1027-y			+= oel9m1027_core.o oel9m1027_fb.o
