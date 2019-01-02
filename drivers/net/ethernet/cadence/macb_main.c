@@ -1972,11 +1972,6 @@ static void macb_reset_hw(struct macb *bp)
 	unsigned int q;
 	u32 ctrl = macb_readl(bp, NCR);
 
-	/* save the MDIO enable value, do not turn it off if it's
-	 * on.  The bus may be shared with another MAC
-	 */
-	int mpe_val = macb_readl(bp, NCR) & MACB_BIT(MPE);
-
 	/* Disable RX and TX (XXX: Should we halt the transmission
 	 * more gracefully?)
 	 */
