@@ -109,6 +109,14 @@ $(tar-pkgs):
 	$(MAKE) -f $(srctree)/Makefile
 	+$(CONFIG_SHELL) $(srctree)/scripts/package/buildtar $@
 
+# ni-pkg - generate an NI Zynq FIT image for all device models
+# ---------------------------------------------------------------------------
+
+PHONY += ni-pkg
+ni-pkg:
+	+$(MAKE) -f $(srctree)/Makefile Image modules dtbs
+	$(CONFIG_SHELL) $(srctree)/scripts/package/buildnipkg
+
 # perf-pkg - generate a source tarball with perf source
 # ---------------------------------------------------------------------------
 
@@ -153,6 +161,7 @@ help:
 	@echo '  targz-pkg           - Build the kernel as a gzip compressed tarball'
 	@echo '  tarbz2-pkg          - Build the kernel as a bzip2 compressed tarball'
 	@echo '  tarxz-pkg           - Build the kernel as a xz compressed tarball'
+	@echo '  ni-pkg              - Build the kernel and needed files for NI targets'
 	@echo '  perf-tar-src-pkg    - Build $(perf-tar).tar source tarball'
 	@echo '  perf-targz-src-pkg  - Build $(perf-tar).tar.gz source tarball'
 	@echo '  perf-tarbz2-src-pkg - Build $(perf-tar).tar.bz2 source tarball'
