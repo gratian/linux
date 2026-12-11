@@ -23,12 +23,15 @@
 #include <linux/mtd/mtd.h>
 #include <linux/mtd/rawnand.h>
 #include <linux/mtd/nand_ecc.h>
+#include <linux/mtd/onfi.h>
 #include <linux/mtd/partitions.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+
+#include "internals.h"
 
 #define PL353_NAND_DRIVER_NAME "xilinx_nand"
 
@@ -105,6 +108,7 @@ struct pl353_nand_command_format {
  * @end_cmd:		End command
  */
 struct pl353_nand_info {
+	struct nand_controller controller;
 	struct nand_chip chip;
 	struct mtd_partition *parts;
 	void __iomem *nand_base;
@@ -112,6 +116,7 @@ struct pl353_nand_info {
 	unsigned long end_cmd;
 	int last_read_page;
 	int ondie_ecc_enabled;
+	int ondie_ecc_state;
 };
 
 /*
@@ -256,7 +261,7 @@ MODULE_PARM_DESC(enable_subpage_write, "Load-time parameter to toggle subpage wr
  *
  * Return:	0 on success or error value on failure
  */
-static int pl353_nand_calculate_hwecc(struct mtd_info *mtd,
+static int pl353_nand_calculate_hwecc(struct nand_chip *chip,
 				const u8 *data, u8 *ecc_code)
 {
 	u32 ecc_value, ecc_status;
@@ -323,7 +328,7 @@ static int onehot(unsigned short value)
  *		1 if single bit error found and corrected.
  *		-1 if multiple ECC errors found.
  */
-static int pl353_nand_correct_data(struct mtd_info *mtd, unsigned char *buf,
+static int pl353_nand_correct_data(struct nand_chip *chip, unsigned char *buf,
 				unsigned char *read_ecc,
 				unsigned char *calc_ecc)
 {
@@ -368,23 +373,23 @@ static int pl353_nand_correct_data(struct mtd_info *mtd, unsigned char *buf,
  *
  * Return:	Always return zero
  */
-static int pl353_nand_read_oob(struct mtd_info *mtd, struct nand_chip *chip,
-			    int page)
+static int pl353_nand_read_oob(struct nand_chip *chip, int page)
 {
+	struct mtd_info *mtd = nand_to_mtd(chip);
 	unsigned long data_phase_addr;
 	uint8_t *p;
 
-	chip->cmdfunc(mtd, NAND_CMD_READOOB, 0, page);
+	chip->legacy.cmdfunc(chip, NAND_CMD_READOOB, 0, page);
 
 	p = chip->oob_poi;
-	chip->read_buf(mtd, p,
+	chip->legacy.read_buf(chip, p,
 			(mtd->oobsize - PL353_NAND_LAST_TRANSFER_LENGTH));
 	p += (mtd->oobsize - PL353_NAND_LAST_TRANSFER_LENGTH);
 
-	data_phase_addr = (unsigned long __force)chip->IO_ADDR_R;
+	data_phase_addr = (unsigned long __force)chip->legacy.IO_ADDR_R;
 	data_phase_addr |= PL353_NAND_CLEAR_CS;
-	chip->IO_ADDR_R = (void __iomem * __force)data_phase_addr;
-	chip->read_buf(mtd, p, PL353_NAND_LAST_TRANSFER_LENGTH);
+	chip->legacy.IO_ADDR_R = (void __iomem * __force)data_phase_addr;
+	chip->legacy.read_buf(chip, p, PL353_NAND_LAST_TRANSFER_LENGTH);
 
 	return 0;
 }
@@ -397,28 +402,28 @@ static int pl353_nand_read_oob(struct mtd_info *mtd, struct nand_chip *chip,
  *
  * Return:	Zero on success and EIO on failure
  */
-static int pl353_nand_write_oob(struct mtd_info *mtd, struct nand_chip *chip,
-			     int page)
+static int pl353_nand_write_oob(struct nand_chip *chip, int page)
 {
+	struct mtd_info *mtd = nand_to_mtd(chip);
 	int status = 0;
 	const uint8_t *buf = chip->oob_poi;
 	unsigned long data_phase_addr;
 
-	chip->cmdfunc(mtd, NAND_CMD_SEQIN, mtd->writesize, page);
+	chip->legacy.cmdfunc(chip, NAND_CMD_SEQIN, mtd->writesize, page);
 
-	chip->write_buf(mtd, buf,
+	chip->legacy.write_buf(chip, buf,
 			(mtd->oobsize - PL353_NAND_LAST_TRANSFER_LENGTH));
 	buf += (mtd->oobsize - PL353_NAND_LAST_TRANSFER_LENGTH);
 
-	data_phase_addr = (unsigned long __force)chip->IO_ADDR_W;
+	data_phase_addr = (unsigned long __force)chip->legacy.IO_ADDR_W;
 	data_phase_addr |= PL353_NAND_CLEAR_CS;
 	data_phase_addr |= (1 << END_CMD_VALID_SHIFT);
-	chip->IO_ADDR_W = (void __iomem * __force)data_phase_addr;
-	chip->write_buf(mtd, buf, PL353_NAND_LAST_TRANSFER_LENGTH);
+	chip->legacy.IO_ADDR_W = (void __iomem * __force)data_phase_addr;
+	chip->legacy.write_buf(chip, buf, PL353_NAND_LAST_TRANSFER_LENGTH);
 
 	/* Send command to program the OOB data */
-	chip->cmdfunc(mtd, NAND_CMD_PAGEPROG, -1, -1);
-	status = chip->waitfunc(mtd, chip);
+	chip->legacy.cmdfunc(chip, NAND_CMD_PAGEPROG, -1, -1);
+	status = chip->legacy.waitfunc(chip);
 
 	return status & NAND_STATUS_FAIL ? -EIO : 0;
 }
@@ -433,41 +438,52 @@ static int pl353_nand_write_oob(struct mtd_info *mtd, struct nand_chip *chip,
  *
  * Return:	Always return zero
  */
-static int pl353_nand_read_page_raw(struct mtd_info *mtd,
-				struct nand_chip *chip,
+static int pl353_nand_read_page_raw(struct nand_chip *chip,
 				uint8_t *buf, int oob_required, int page)
 {
+	struct mtd_info *mtd = nand_to_mtd(chip);
 	unsigned long data_phase_addr;
 	uint8_t *p;
+	int ret;
 
-	chip->read_buf(mtd, buf, mtd->writesize);
+	ret = nand_read_page_op(chip, page, 0, NULL, 0);
+	if (ret)
+		return ret;
+
+	chip->legacy.read_buf(chip, buf, mtd->writesize);
 
 	p = chip->oob_poi;
-	chip->read_buf(mtd, p,
+	chip->legacy.read_buf(chip, p,
 			(mtd->oobsize - PL353_NAND_LAST_TRANSFER_LENGTH));
 	p += (mtd->oobsize - PL353_NAND_LAST_TRANSFER_LENGTH);
 
-	data_phase_addr = (unsigned long __force)chip->IO_ADDR_R;
+	data_phase_addr = (unsigned long __force)chip->legacy.IO_ADDR_R;
 	data_phase_addr |= PL353_NAND_CLEAR_CS;
-	chip->IO_ADDR_R = (void __iomem * __force)data_phase_addr;
+	chip->legacy.IO_ADDR_R = (void __iomem * __force)data_phase_addr;
 
-	chip->read_buf(mtd, p, PL353_NAND_LAST_TRANSFER_LENGTH);
+	chip->legacy.read_buf(chip, p, PL353_NAND_LAST_TRANSFER_LENGTH);
 	return 0;
 }
 
-static int pl353_nand_read_subpage_raw(struct mtd_info *mtd,
-				    struct nand_chip *chip, uint32_t data_offs,
-				    uint32_t readlen, uint8_t *buf, int page)
+static int pl353_nand_read_subpage_raw(struct nand_chip *chip,
+				    uint32_t data_offs, uint32_t readlen,
+				    uint8_t *buf, int page)
 {
+	int ret;
+
+	ret = nand_read_page_op(chip, page, 0, NULL, 0);
+	if (ret)
+		return ret;
+
 	if (data_offs != 0) {
-		chip->cmdfunc(mtd, NAND_CMD_RNDOUT, data_offs, -1);
+		chip->legacy.cmdfunc(chip, NAND_CMD_RNDOUT, data_offs, -1);
 		buf += data_offs;
 	}
 
 	/* readlen must be a multiple of 4. */
 	readlen = (((readlen + 3) >> 2) << 2);
 
-	chip->read_buf(mtd, buf, readlen);
+	chip->legacy.read_buf(chip, buf, readlen);
 	return 0;
 }
 
@@ -480,29 +496,34 @@ static int pl353_nand_read_subpage_raw(struct mtd_info *mtd,
  *
  * Return:	Always return zero
  */
-static int pl353_nand_write_page_raw(struct mtd_info *mtd,
-				    struct nand_chip *chip,
+static int pl353_nand_write_page_raw(struct nand_chip *chip,
 				    const uint8_t *buf,
 				    int oob_required, int page)
 {
+	struct mtd_info *mtd = nand_to_mtd(chip);
 	unsigned long data_phase_addr;
 	uint8_t *p;
+	int ret;
 
-	chip->write_buf(mtd, buf, mtd->writesize);
+	ret = nand_prog_page_begin_op(chip, page, 0, NULL, 0);
+	if (ret)
+		return ret;
+
+	chip->legacy.write_buf(chip, buf, mtd->writesize);
 
 	p = chip->oob_poi;
-	chip->write_buf(mtd, p,
+	chip->legacy.write_buf(chip, p,
 			(mtd->oobsize - PL353_NAND_LAST_TRANSFER_LENGTH));
 	p += (mtd->oobsize - PL353_NAND_LAST_TRANSFER_LENGTH);
 
-	data_phase_addr = (unsigned long __force)chip->IO_ADDR_W;
+	data_phase_addr = (unsigned long __force)chip->legacy.IO_ADDR_W;
 	data_phase_addr |= PL353_NAND_CLEAR_CS;
 	data_phase_addr |= (1 << END_CMD_VALID_SHIFT);
-	chip->IO_ADDR_W = (void __iomem * __force)data_phase_addr;
+	chip->legacy.IO_ADDR_W = (void __iomem * __force)data_phase_addr;
 
-	chip->write_buf(mtd, p, PL353_NAND_LAST_TRANSFER_LENGTH);
+	chip->legacy.write_buf(chip, p, PL353_NAND_LAST_TRANSFER_LENGTH);
 
-	return 0;
+	return nand_prog_page_end_op(chip);
 }
 
 /**
@@ -515,13 +536,12 @@ static int pl353_nand_write_page_raw(struct mtd_info *mtd,
  * @oob_required: must write chip->oob_poi to OOB
  *
  */
-static int pl353_nand_write_subpage_raw(struct mtd_info *mtd,
-				     struct nand_chip *chip, uint32_t offset,
-				     uint32_t data_len, const uint8_t *data_buf,
+static int pl353_nand_write_subpage_raw(struct nand_chip *chip,
+				     uint32_t offset, uint32_t data_len,
+				     const uint8_t *data_buf,
 				     int oob_required, int page)
 {
-	return pl353_nand_write_page_raw(mtd, chip, data_buf, oob_required,
-					 page);
+	return pl353_nand_write_page_raw(chip, data_buf, oob_required, page);
 }
 
 /**
@@ -535,35 +555,41 @@ static int pl353_nand_write_subpage_raw(struct mtd_info *mtd,
  *
  * Return:	Always return zero
  */
-static int pl353_nand_write_page_hwecc(struct mtd_info *mtd,
-				    struct nand_chip *chip, const uint8_t *buf,
+static int pl353_nand_write_page_hwecc(struct nand_chip *chip,
+				    const uint8_t *buf,
 				    int oob_required, int page)
 {
+	struct mtd_info *mtd = nand_to_mtd(chip);
 	int i, eccsize = chip->ecc.size;
 	int eccsteps = chip->ecc.steps;
-	uint8_t *ecc_calc = chip->buffers->ecccalc;
+	uint8_t *ecc_calc = chip->ecc.calc_buf;
 	const uint8_t *p = buf;
 	struct mtd_oob_region oobregion = { };
 	int section = 0;
 	unsigned long data_phase_addr;
 	uint8_t *oob_ptr;
+	int ret;
+
+	ret = nand_prog_page_begin_op(chip, page, 0, NULL, 0);
+	if (ret)
+		return ret;
 
 	for ( ; (eccsteps - 1); eccsteps--) {
-		chip->write_buf(mtd, p, eccsize);
+		chip->legacy.write_buf(chip, p, eccsize);
 		p += eccsize;
 	}
-	chip->write_buf(mtd, p, (eccsize - PL353_NAND_LAST_TRANSFER_LENGTH));
+	chip->legacy.write_buf(chip, p, (eccsize - PL353_NAND_LAST_TRANSFER_LENGTH));
 	p += (eccsize - PL353_NAND_LAST_TRANSFER_LENGTH);
 
 	/* Set ECC Last bit to 1 */
-	data_phase_addr = (unsigned long __force)chip->IO_ADDR_W;
+	data_phase_addr = (unsigned long __force)chip->legacy.IO_ADDR_W;
 	data_phase_addr |= PL353_NAND_ECC_LAST;
-	chip->IO_ADDR_W = (void __iomem * __force)data_phase_addr;
-	chip->write_buf(mtd, p, PL353_NAND_LAST_TRANSFER_LENGTH);
+	chip->legacy.IO_ADDR_W = (void __iomem * __force)data_phase_addr;
+	chip->legacy.write_buf(chip, p, PL353_NAND_LAST_TRANSFER_LENGTH);
 
 	/* Wait for ECC to be calculated and read the error values */
 	p = buf;
-	chip->ecc.calculate(mtd, p, &ecc_calc[0]);
+	chip->ecc.calculate(chip, p, &ecc_calc[0]);
 
 	for (i = 0; i < chip->ecc.total; i++) {
 		if (!oobregion.length)
@@ -575,23 +601,23 @@ static int pl353_nand_write_page_hwecc(struct mtd_info *mtd,
 	}
 
 	/* Clear ECC last bit */
-	data_phase_addr = (unsigned long __force)chip->IO_ADDR_W;
+	data_phase_addr = (unsigned long __force)chip->legacy.IO_ADDR_W;
 	data_phase_addr &= ~PL353_NAND_ECC_LAST;
-	chip->IO_ADDR_W = (void __iomem * __force)data_phase_addr;
+	chip->legacy.IO_ADDR_W = (void __iomem * __force)data_phase_addr;
 
 	/* Write the spare area with ECC bytes */
 	oob_ptr = chip->oob_poi;
-	chip->write_buf(mtd, oob_ptr,
+	chip->legacy.write_buf(chip, oob_ptr,
 			(mtd->oobsize - PL353_NAND_LAST_TRANSFER_LENGTH));
 
-	data_phase_addr = (unsigned long __force)chip->IO_ADDR_W;
+	data_phase_addr = (unsigned long __force)chip->legacy.IO_ADDR_W;
 	data_phase_addr |= PL353_NAND_CLEAR_CS;
 	data_phase_addr |= (1 << END_CMD_VALID_SHIFT);
-	chip->IO_ADDR_W = (void __iomem * __force)data_phase_addr;
+	chip->legacy.IO_ADDR_W = (void __iomem * __force)data_phase_addr;
 	oob_ptr += (mtd->oobsize - PL353_NAND_LAST_TRANSFER_LENGTH);
-	chip->write_buf(mtd, oob_ptr, PL353_NAND_LAST_TRANSFER_LENGTH);
+	chip->legacy.write_buf(chip, oob_ptr, PL353_NAND_LAST_TRANSFER_LENGTH);
 
-	return 0;
+	return nand_prog_page_end_op(chip);
 }
 
 /**
@@ -603,21 +629,22 @@ static int pl353_nand_write_page_hwecc(struct mtd_info *mtd,
  *
  * Return:	Always return zero
  */
-static int pl353_nand_write_page_swecc(struct mtd_info *mtd,
-				    struct nand_chip *chip, const uint8_t *buf,
+static int pl353_nand_write_page_swecc(struct nand_chip *chip,
+				    const uint8_t *buf,
 				    int oob_required, int page)
 {
+	struct mtd_info *mtd = nand_to_mtd(chip);
 	int i, eccsize = chip->ecc.size;
 	int eccbytes = chip->ecc.bytes;
 	int eccsteps = chip->ecc.steps;
-	uint8_t *ecc_calc = chip->buffers->ecccalc;
+	uint8_t *ecc_calc = chip->ecc.calc_buf;
 	const uint8_t *p = buf;
 	struct mtd_oob_region oobregion = { };
 	int section = 0;
 
 	/* Software ecc calculation */
 	for (i = 0; eccsteps; eccsteps--, i += eccbytes, p += eccsize)
-		chip->ecc.calculate(mtd, p, &ecc_calc[i]);
+		chip->ecc.calculate(chip, p, &ecc_calc[i]);
 
 	for (i = 0; i < chip->ecc.total; i++) {
 		if (!oobregion.length)
@@ -628,9 +655,7 @@ static int pl353_nand_write_page_swecc(struct mtd_info *mtd,
 		oobregion.offset++;
 	}
 
-	chip->ecc.write_page_raw(mtd, chip, buf, 1, page);
-
-	return 0;
+	return chip->ecc.write_page_raw(chip, buf, 1, page);
 }
 
 /**
@@ -646,55 +671,60 @@ static int pl353_nand_write_page_swecc(struct mtd_info *mtd,
  *
  * Return:	0 always and updates ECC operation status in to MTD structure
  */
-static int pl353_nand_read_page_hwecc(struct mtd_info *mtd,
-				     struct nand_chip *chip,
+static int pl353_nand_read_page_hwecc(struct nand_chip *chip,
 				     uint8_t *buf, int oob_required, int page)
 {
+	struct mtd_info *mtd = nand_to_mtd(chip);
 	int i, stat, eccsize = chip->ecc.size;
 	int eccbytes = chip->ecc.bytes;
 	int eccsteps = chip->ecc.steps;
 	uint8_t *p = buf;
-	uint8_t *ecc_calc = chip->buffers->ecccalc;
-	uint8_t *ecc_code = chip->buffers->ecccode;
+	uint8_t *ecc_calc = chip->ecc.calc_buf;
+	uint8_t *ecc_code = chip->ecc.code_buf;
 	struct mtd_oob_region oobregion = { };
 	int section = 0;
 	unsigned long data_phase_addr;
 	uint8_t *oob_ptr;
+	int ret;
+
+	ret = nand_read_page_op(chip, page, 0, NULL, 0);
+	if (ret)
+		return ret;
 
 	for ( ; (eccsteps - 1); eccsteps--) {
-		chip->read_buf(mtd, p, eccsize);
+		chip->legacy.read_buf(chip, p, eccsize);
 		p += eccsize;
 	}
-	chip->read_buf(mtd, p, (eccsize - PL353_NAND_LAST_TRANSFER_LENGTH));
+	chip->legacy.read_buf(chip, p, (eccsize - PL353_NAND_LAST_TRANSFER_LENGTH));
 	p += (eccsize - PL353_NAND_LAST_TRANSFER_LENGTH);
 
 	/* Set ECC Last bit to 1 */
-	data_phase_addr = (unsigned long __force)chip->IO_ADDR_R;
+	data_phase_addr = (unsigned long __force)chip->legacy.IO_ADDR_R;
 	data_phase_addr |= PL353_NAND_ECC_LAST;
-	chip->IO_ADDR_R = (void __iomem * __force)data_phase_addr;
-	chip->read_buf(mtd, p, PL353_NAND_LAST_TRANSFER_LENGTH);
+	chip->legacy.IO_ADDR_R = (void __iomem * __force)data_phase_addr;
+	chip->legacy.read_buf(chip, p, PL353_NAND_LAST_TRANSFER_LENGTH);
 
 	/* Read the calculated ECC value */
 	p = buf;
-	chip->ecc.calculate(mtd, p, &ecc_calc[0]);
+	chip->ecc.calculate(chip, p, &ecc_calc[0]);
 
 	/* Clear ECC last bit */
-	data_phase_addr = (unsigned long __force)chip->IO_ADDR_R;
+	data_phase_addr = (unsigned long __force)chip->legacy.IO_ADDR_R;
 	data_phase_addr &= ~PL353_NAND_ECC_LAST;
-	chip->IO_ADDR_R = (void __iomem * __force)data_phase_addr;
+	chip->legacy.IO_ADDR_R = (void __iomem * __force)data_phase_addr;
 
 	/* Read the stored ECC value */
 	oob_ptr = chip->oob_poi;
-	chip->read_buf(mtd, oob_ptr,
+	chip->legacy.read_buf(chip, oob_ptr,
 			(mtd->oobsize - PL353_NAND_LAST_TRANSFER_LENGTH));
 
 	/* de-assert chip select */
-	data_phase_addr = (unsigned long __force)chip->IO_ADDR_R;
+	data_phase_addr = (unsigned long __force)chip->legacy.IO_ADDR_R;
 	data_phase_addr |= PL353_NAND_CLEAR_CS;
-	chip->IO_ADDR_R = (void __iomem * __force)data_phase_addr;
+	chip->legacy.IO_ADDR_R = (void __iomem * __force)data_phase_addr;
 
 	oob_ptr += (mtd->oobsize - PL353_NAND_LAST_TRANSFER_LENGTH);
-	chip->read_buf(mtd, oob_ptr, PL353_NAND_LAST_TRANSFER_LENGTH);
+	chip->legacy.read_buf(chip, oob_ptr, PL353_NAND_LAST_TRANSFER_LENGTH);
 
 	for (i = 0; i < chip->ecc.total; i++) {
 		if (!oobregion.length)
@@ -710,7 +740,7 @@ static int pl353_nand_read_page_hwecc(struct mtd_info *mtd,
 
 	/* Check ECC error for all blocks and correct if it is correctable */
 	for (i = 0 ; eccsteps; eccsteps--, i += eccbytes, p += eccsize) {
-		stat = chip->ecc.correct(mtd, p, &ecc_code[i], &ecc_calc[i]);
+		stat = chip->ecc.correct(chip, p, &ecc_code[i], &ecc_calc[i]);
 		if (stat < 0)
 			mtd->ecc_stats.failed++;
 		else
@@ -729,23 +759,23 @@ static int pl353_nand_read_page_hwecc(struct mtd_info *mtd,
  *
  * Return:	Always return zero
  */
-static int pl353_nand_read_page_swecc(struct mtd_info *mtd,
-				     struct nand_chip *chip,
+static int pl353_nand_read_page_swecc(struct nand_chip *chip,
 				     uint8_t *buf,  int oob_required, int page)
 {
+	struct mtd_info *mtd = nand_to_mtd(chip);
 	int i, eccsize = chip->ecc.size;
 	int eccbytes = chip->ecc.bytes;
 	int eccsteps = chip->ecc.steps;
 	uint8_t *p = buf;
-	uint8_t *ecc_calc = chip->buffers->ecccalc;
-	uint8_t *ecc_code = chip->buffers->ecccode;
+	uint8_t *ecc_calc = chip->ecc.calc_buf;
+	uint8_t *ecc_code = chip->ecc.code_buf;
 	struct mtd_oob_region oobregion = { };
 	int section = 0;
 
-	chip->ecc.read_page_raw(mtd, chip, buf, page, 1);
+	chip->ecc.read_page_raw(chip, buf, 1, page);
 
 	for (i = 0; eccsteps; eccsteps--, i += eccbytes, p += eccsize)
-		chip->ecc.calculate(mtd, p, &ecc_calc[i]);
+		chip->ecc.calculate(chip, p, &ecc_calc[i]);
 
 	for (i = 0; i < chip->ecc.total; i++) {
 		if (!oobregion.length)
@@ -762,7 +792,7 @@ static int pl353_nand_read_page_swecc(struct mtd_info *mtd,
 	for (i = 0 ; eccsteps; eccsteps--, i += eccbytes, p += eccsize) {
 		int stat;
 
-		stat = chip->ecc.correct(mtd, p, &ecc_code[i], &ecc_calc[i]);
+		stat = chip->ecc.correct(chip, p, &ecc_code[i], &ecc_calc[i]);
 		if (stat < 0)
 			mtd->ecc_stats.failed++;
 		else
@@ -776,7 +806,7 @@ static int pl353_nand_read_page_swecc(struct mtd_info *mtd,
  * @mtd:	Pointer to the mtd info structure
  * @chip:	Pointer to the NAND chip info structure
  */
-static void pl353_nand_select_chip(struct mtd_info *mtd, int chip)
+static void pl353_nand_select_chip(struct nand_chip *nand_chip, int chip)
 {
 	/* CS is automatically asserted when a command or data access is
 	 * started. In this function we only need to deassert CS when the
@@ -784,15 +814,13 @@ static void pl353_nand_select_chip(struct mtd_info *mtd, int chip)
 	 * do this is to read a byte of data from the NAND chip.
 	 */
 	if (-1 == chip) {
-		struct nand_chip *nand_chip;
 		unsigned long data_phase_addr;
 
-		nand_chip = mtd_to_nand(mtd);
-		data_phase_addr = (unsigned long __force)nand_chip->IO_ADDR_R;
+		data_phase_addr = (unsigned long __force)nand_chip->legacy.IO_ADDR_R;
 		data_phase_addr |= PL353_NAND_CLEAR_CS;
-		nand_chip->IO_ADDR_R = (void __iomem *__force)data_phase_addr;
+		nand_chip->legacy.IO_ADDR_R = (void __iomem *__force)data_phase_addr;
 
-		readb(nand_chip->IO_ADDR_R);
+		readb(nand_chip->legacy.IO_ADDR_R);
 	}
 	return;
 }
@@ -804,13 +832,14 @@ static void pl353_nand_select_chip(struct mtd_info *mtd, int chip)
  * @column:	The column address for this command, -1 if none
  * @page_addr:	The page address for this command, -1 if none
  */
-static void pl353_nand_cmd_function(struct mtd_info *mtd, unsigned int command,
-				 int column, int page_addr)
+static void pl353_nand_cmd_function(struct nand_chip *chip,
+				    unsigned int command, int column,
+				    int page_addr)
 {
-	struct nand_chip *chip = mtd_to_nand(mtd);
+	struct mtd_info *mtd = nand_to_mtd(chip);
 	const struct pl353_nand_command_format *curr_cmd = NULL;
 	struct pl353_nand_info *xnand =
-		container_of(mtd_to_nand(mtd), struct pl353_nand_info, chip);
+		container_of(chip, struct pl353_nand_info, chip);
 	void __iomem *cmd_addr;
 	unsigned long cmd_data = 0, end_cmd_valid = 0;
 	unsigned long cmd_phase_addr, data_phase_addr, end_cmd, i;
@@ -891,8 +920,8 @@ static void pl353_nand_cmd_function(struct mtd_info *mtd, unsigned int command,
 			  (end_cmd << END_CMD_SHIFT)                      |
 			  (0x0 << ECC_LAST_SHIFT);
 
-	chip->IO_ADDR_R = (void __iomem * __force)data_phase_addr;
-	chip->IO_ADDR_W = chip->IO_ADDR_R;
+	chip->legacy.IO_ADDR_R = (void __iomem * __force)data_phase_addr;
+	chip->legacy.IO_ADDR_W = chip->legacy.IO_ADDR_R;
 
 	/* Command phase AXI write */
 	/* Read & Write */
@@ -904,7 +933,7 @@ static void pl353_nand_cmd_function(struct mtd_info *mtd, unsigned int command,
 		if (mtd->writesize > PL353_NAND_ECC_SIZE) {
 			cmd_data |= page_addr << 16;
 			/* Another address cycle for devices > 128MiB */
-			if (chip->chipsize > (128 << 20)) {
+			if (nanddev_target_size(&chip->base) > (128 << 20)) {
 				pl353_nand_write32(cmd_addr, cmd_data);
 				cmd_data = (page_addr >> 16);
 			}
@@ -950,7 +979,7 @@ static void pl353_nand_cmd_function(struct mtd_info *mtd, unsigned int command,
 
 		/* Wait till the device is ready or timeout */
 		do {
-			if (chip->dev_ready(mtd))
+			if (chip->legacy.dev_ready(chip))
 				break;
 			else
 				cpu_relax();
@@ -968,9 +997,9 @@ static void pl353_nand_cmd_function(struct mtd_info *mtd, unsigned int command,
 		if (xnand->ondie_ecc_enabled) {
 			uint8_t status;
 
-			pl353_nand_cmd_function(mtd, NAND_CMD_STATUS, -1, -1);
-			status = chip->read_byte(mtd);
-			pl353_nand_cmd_function(mtd, NAND_CMD_READ0_ONLY, -1,
+			pl353_nand_cmd_function(chip, NAND_CMD_STATUS, -1, -1);
+			status = chip->legacy.read_byte(chip);
+			pl353_nand_cmd_function(chip, NAND_CMD_READ0_ONLY, -1,
 						-1);
 			if (status & NAND_STATUS_RR)
 				++mtd->ecc_stats.corrected;
@@ -991,15 +1020,14 @@ static void pl353_nand_cmd_function(struct mtd_info *mtd, unsigned int command,
  * @buf:	Pointer to the buffer to store read data
  * @len:	Number of bytes to read
  */
-static void pl353_nand_read_buf(struct mtd_info *mtd, uint8_t *buf, int len)
+static void pl353_nand_read_buf(struct nand_chip *chip, uint8_t *buf, int len)
 {
 	int i;
-	struct nand_chip *chip = mtd_to_nand(mtd);
 	unsigned long *ptr = (unsigned long *)buf;
 
 	len >>= 2;
 	for (i = 0; i < len; i++)
-		ptr[i] = readl(chip->IO_ADDR_R);
+		ptr[i] = readl(chip->legacy.IO_ADDR_R);
 }
 
 /**
@@ -1008,17 +1036,16 @@ static void pl353_nand_read_buf(struct mtd_info *mtd, uint8_t *buf, int len)
  * @buf:	Pointer to the buffer to store read data
  * @len:	Number of bytes to write
  */
-static void pl353_nand_write_buf(struct mtd_info *mtd, const uint8_t *buf,
+static void pl353_nand_write_buf(struct nand_chip *chip, const uint8_t *buf,
 				int len)
 {
 	int i;
-	struct nand_chip *chip = mtd_to_nand(mtd);
 	unsigned long *ptr = (unsigned long *)buf;
 
 	len >>= 2;
 
 	for (i = 0; i < len; i++)
-		writel(ptr[i], chip->IO_ADDR_W);
+		writel(ptr[i], chip->legacy.IO_ADDR_W);
 }
 
 /**
@@ -1027,7 +1054,7 @@ static void pl353_nand_write_buf(struct mtd_info *mtd, const uint8_t *buf,
  *
  * Return:	0 on busy or 1 on ready state
  */
-static int pl353_nand_device_ready(struct mtd_info *mtd)
+static int pl353_nand_device_ready(struct nand_chip *chip)
 {
 	if (pl353_smc_get_nand_int_status_raw()) {
 		pl353_smc_clr_nand_int();
@@ -1044,19 +1071,18 @@ static int pl353_nand_device_ready(struct mtd_info *mtd)
  *
  * Return:	1 on detect, 0 if fail to detect
  */
-static int pl353_nand_detect_ondie_ecc(struct mtd_info *mtd)
+static int pl353_nand_detect_ondie_ecc(struct nand_chip *nand_chip)
 {
-	struct nand_chip *nand_chip = mtd_to_nand(mtd);
 	u8 maf_id, dev_id, i, get_feature;
 	u8 set_feature[4] = { 0x08, 0x00, 0x00, 0x00 };
 
 	/* Check if On-Die ECC flash */
-	nand_chip->cmdfunc(mtd, NAND_CMD_RESET, -1, -1);
-	nand_chip->cmdfunc(mtd, NAND_CMD_READID, 0x00, -1);
+	nand_chip->legacy.cmdfunc(nand_chip, NAND_CMD_RESET, -1, -1);
+	nand_chip->legacy.cmdfunc(nand_chip, NAND_CMD_READID, 0x00, -1);
 
 	/* Read manufacturer and device IDs */
-	maf_id = readb(nand_chip->IO_ADDR_R);
-	dev_id = readb(nand_chip->IO_ADDR_R);
+	maf_id = readb(nand_chip->legacy.IO_ADDR_R);
+	dev_id = readb(nand_chip->legacy.IO_ADDR_R);
 
 	if ((maf_id == NAND_MFR_MICRON) &&
 	    ((dev_id == 0xf1) || (dev_id == 0xa1) ||
@@ -1068,23 +1094,23 @@ static int pl353_nand_detect_ondie_ecc(struct mtd_info *mtd)
 	     (dev_id == 0xb3) ||
 	     (dev_id == 0xd3) || (dev_id == 0xc3))) {
 
-		nand_chip->cmdfunc(mtd, NAND_CMD_GET_FEATURES,
+		nand_chip->legacy.cmdfunc(nand_chip, NAND_CMD_GET_FEATURES,
 				   ONDIE_ECC_FEATURE_ADDR, -1);
-		get_feature = readb(nand_chip->IO_ADDR_R);
+		get_feature = readb(nand_chip->legacy.IO_ADDR_R);
 
 		if (get_feature & 0x08) {
 			return 1;
 		} else {
-			nand_chip->cmdfunc(mtd, NAND_CMD_SET_FEATURES,
+			nand_chip->legacy.cmdfunc(nand_chip, NAND_CMD_SET_FEATURES,
 					   ONDIE_ECC_FEATURE_ADDR, -1);
 			for (i = 0; i < 4; i++)
-				writeb(set_feature[i], nand_chip->IO_ADDR_W);
+				writeb(set_feature[i], nand_chip->legacy.IO_ADDR_W);
 
 			ndelay(1000);
 
-			nand_chip->cmdfunc(mtd, NAND_CMD_GET_FEATURES,
+			nand_chip->legacy.cmdfunc(nand_chip, NAND_CMD_GET_FEATURES,
 					   ONDIE_ECC_FEATURE_ADDR, -1);
-			get_feature = readb(nand_chip->IO_ADDR_R);
+			get_feature = readb(nand_chip->legacy.IO_ADDR_R);
 
 			if (get_feature & 0x08)
 				return 1;
@@ -1093,6 +1119,30 @@ static int pl353_nand_detect_ondie_ecc(struct mtd_info *mtd)
 	}
 
 	return 0;
+}
+
+/* The ONFI NOP value is not kept by the core, so read it from the param page */
+static u8 pl353_nand_programs_per_page(struct nand_chip *chip)
+{
+	struct nand_onfi_params *p;
+	u8 nop = 0;
+
+	if (!chip->parameters.onfi)
+		return 0;
+
+	p = kzalloc(sizeof(*p), GFP_KERNEL);
+	if (!p)
+		return 0;
+
+	chip->legacy.cmdfunc(chip, NAND_CMD_PARAM, 0, -1);
+	chip->legacy.read_buf(chip, (uint8_t *)p, sizeof(*p));
+	pl353_nand_select_chip(chip, -1);
+
+	if (!memcmp(p->sig, "ONFI", 4))
+		nop = p->programs_per_page;
+
+	kfree(p);
+	return nop;
 }
 
 /**
@@ -1107,7 +1157,7 @@ static void pl353_nand_ecc_init(struct mtd_info *mtd, int ondie_ecc_state)
 {
 	struct nand_chip *nand_chip = mtd_to_nand(mtd);
 
-	nand_chip->ecc.mode = NAND_ECC_HW;
+	nand_chip->ecc.engine_type = NAND_ECC_ENGINE_TYPE_ON_HOST;
 	nand_chip->ecc.read_oob = pl353_nand_read_oob;
 	nand_chip->ecc.read_page_raw = pl353_nand_read_page_raw;
 	nand_chip->ecc.strength = 1;
@@ -1136,9 +1186,9 @@ static void pl353_nand_ecc_init(struct mtd_info *mtd, int ondie_ecc_state)
 			nand_chip->options &= ~(NAND_SUBPAGE_READ);
 
 		/* NAND with on-die ECC may support subpage writes */
-		if (nand_chip->onfi_version)
+		if (pl353_nand_programs_per_page(nand_chip) > 1)
 			nand_chip->ecc.size /=
-				nand_chip->onfi_params.programs_per_page;
+				pl353_nand_programs_per_page(nand_chip);
 
 		if (enable_subpage_write)
 			nand_chip->options &= ~(NAND_NO_SUBPAGE_WRITE);
@@ -1187,6 +1237,65 @@ static void pl353_nand_ecc_init(struct mtd_info *mtd, int ondie_ecc_state)
 	}
 }
 
+static int pl353_nand_attach_chip(struct nand_chip *nand_chip)
+{
+	struct mtd_info *mtd = nand_to_mtd(nand_chip);
+	struct pl353_nand_info *xnand =
+		container_of(nand_chip, struct pl353_nand_info, chip);
+	int err;
+
+	/* Find and set the best timing mode */
+	if (nand_chip->parameters.onfi) {
+		unsigned long timing_modes =
+			nand_chip->parameters.onfi->async_timing_mode;
+		u8 get_feature, timing_mode = find_last_bit(&timing_modes, 16);
+
+		nand_chip->legacy.cmdfunc(nand_chip, NAND_CMD_GET_FEATURES,
+				TIMING_MODE_FEATURE_ADDR, -1);
+		get_feature = nand_chip->legacy.read_byte(nand_chip);
+
+		if (timing_mode > get_feature) {
+			nand_chip->legacy.cmdfunc(nand_chip,
+					NAND_CMD_SET_FEATURES,
+					TIMING_MODE_FEATURE_ADDR, -1);
+
+			writeb(timing_mode, nand_chip->legacy.IO_ADDR_W);
+			writeb(0, nand_chip->legacy.IO_ADDR_W);
+			writeb(0, nand_chip->legacy.IO_ADDR_W);
+			writeb(0, nand_chip->legacy.IO_ADDR_W);
+
+			ndelay(1000);
+
+			nand_chip->legacy.cmdfunc(nand_chip,
+					NAND_CMD_GET_FEATURES,
+					TIMING_MODE_FEATURE_ADDR, -1);
+			timing_mode = nand_chip->legacy.read_byte(nand_chip);
+		}
+
+		pr_info("NAND device: Using ONFI timing mode %u\n",
+				timing_mode);
+
+		if (timing_mode) {
+			err = pl353_smc_set_onfi_mode(timing_mode);
+			if (err) {
+				dev_warn(mtd->dev.parent,
+				      "failed to set timing for ONFI mode %d\n",
+				      timing_mode);
+			}
+		}
+	}
+
+	pl353_nand_ecc_init(mtd, xnand->ondie_ecc_state);
+	if (nand_chip->options & NAND_BUSWIDTH_16)
+		pl353_smc_set_buswidth(PL353_SMC_MEM_WIDTH_16);
+
+	return 0;
+}
+
+static const struct nand_controller_ops pl353_nand_controller_ops = {
+	.attach_chip = pl353_nand_attach_chip,
+};
+
 /**
  * pl353_nand_probe - Probe method for the NAND driver
  * @pdev:	Pointer to the platform_device structure
@@ -1201,8 +1310,7 @@ static int pl353_nand_probe(struct platform_device *pdev)
 	struct mtd_info *mtd;
 	struct nand_chip *nand_chip;
 	struct resource *res;
-	int ondie_ecc_state;
-	int err = 0;
+	int err;
 
 	xnand = devm_kzalloc(&pdev->dev, sizeof(*xnand), GFP_KERNEL);
 	if (!xnand)
@@ -1216,27 +1324,33 @@ static int pl353_nand_probe(struct platform_device *pdev)
 
 	/* Link the private data with the MTD structure */
 	nand_chip = &xnand->chip;
-	mtd = &xnand->chip.mtd;
+	mtd = nand_to_mtd(nand_chip);
 
-	nand_chip->priv = xnand;
+	nand_controller_init(&xnand->controller);
+	xnand->controller.ops = &pl353_nand_controller_ops;
+	nand_chip->controller = &xnand->controller;
+
+	nand_set_controller_data(nand_chip, xnand);
+	nand_set_flash_node(nand_chip, pdev->dev.of_node);
 	mtd->owner = THIS_MODULE;
 	mtd->name = PL353_NAND_DRIVER_NAME;
+	mtd->dev.parent = &pdev->dev;
 
 	/* Set address of NAND IO lines */
-	nand_chip->IO_ADDR_R = xnand->nand_base;
-	nand_chip->IO_ADDR_W = xnand->nand_base;
+	nand_chip->legacy.IO_ADDR_R = xnand->nand_base;
+	nand_chip->legacy.IO_ADDR_W = xnand->nand_base;
 
 	/* Set the driver entry points for MTD */
-	nand_chip->cmdfunc = pl353_nand_cmd_function;
-	nand_chip->dev_ready = pl353_nand_device_ready;
-	nand_chip->select_chip = pl353_nand_select_chip;
+	nand_chip->legacy.cmdfunc = pl353_nand_cmd_function;
+	nand_chip->legacy.dev_ready = pl353_nand_device_ready;
+	nand_chip->legacy.select_chip = pl353_nand_select_chip;
 
 	/* If we don't set this delay driver sets 20us by default */
-	nand_chip->chip_delay = 30;
+	nand_chip->legacy.chip_delay = 30;
 
 	/* Buffer read/write routines */
-	nand_chip->read_buf = pl353_nand_read_buf;
-	nand_chip->write_buf = pl353_nand_write_buf;
+	nand_chip->legacy.read_buf = pl353_nand_read_buf;
+	nand_chip->legacy.write_buf = pl353_nand_write_buf;
 
 	/* Set the device option and flash width */
 	nand_chip->options = NAND_BUSWIDTH_AUTO;
@@ -1244,68 +1358,20 @@ static int pl353_nand_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, xnand);
 
-	ondie_ecc_state = pl353_nand_detect_ondie_ecc(mtd);
-
-	/* first scan to find the device and get the page size */
-	if (nand_scan_ident(mtd, 1, NULL)) {
-		dev_err(&pdev->dev, "nand_scan_ident for NAND failed\n");
-		return -ENXIO;
-	}
-
-	/* Find and set the best timing mode */
-	if (nand_chip->onfi_version) {
-		unsigned long timing_modes =
-			nand_chip->onfi_params.async_timing_mode;
-		u8 get_feature, timing_mode = find_last_bit(&timing_modes, 16);
-
-		nand_chip->cmdfunc(mtd, NAND_CMD_GET_FEATURES,
-				TIMING_MODE_FEATURE_ADDR, -1);
-		get_feature = nand_chip->read_byte(mtd);
-
-		if (timing_mode > get_feature) {
-			nand_chip->cmdfunc(mtd, NAND_CMD_SET_FEATURES,
-					TIMING_MODE_FEATURE_ADDR, -1);
-
-			writeb(timing_mode, nand_chip->IO_ADDR_W);
-			writeb(0, nand_chip->IO_ADDR_W);
-			writeb(0, nand_chip->IO_ADDR_W);
-			writeb(0, nand_chip->IO_ADDR_W);
-
-			ndelay(1000);
-
-			nand_chip->cmdfunc(mtd, NAND_CMD_GET_FEATURES,
-					TIMING_MODE_FEATURE_ADDR, -1);
-			timing_mode = nand_chip->read_byte(mtd);
-		}
-
-		pr_info("NAND device: Using ONFI timing mode %u\n",
-				timing_mode);
-
-		if (timing_mode) {
-			err = pl353_smc_set_onfi_mode(timing_mode);
-			if (err) {
-				dev_warn(&pdev->dev,
-				      "failed to set timing for ONFI mode %d\n",
-				      timing_mode);
-			}
-		}
-	}
-
-	pl353_nand_ecc_init(mtd, ondie_ecc_state);
-	if (nand_chip->options & NAND_BUSWIDTH_16)
-		pl353_smc_set_buswidth(PL353_SMC_MEM_WIDTH_16);
-
+	xnand->ondie_ecc_state = pl353_nand_detect_ondie_ecc(nand_chip);
 	xnand->last_read_page = -1;
 
-	/* second phase scan */
-	if (nand_scan_tail(mtd)) {
-		dev_err(&pdev->dev, "nand_scan_tail for NAND failed\n");
-		return -ENXIO;
+	err = nand_scan(nand_chip, 1);
+	if (err) {
+		dev_err(&pdev->dev, "nand_scan for NAND failed\n");
+		return err;
 	}
 
-	mtd_device_parse_register(&xnand->chip.mtd, NULL, NULL, NULL, 0);
+	err = mtd_device_parse_register(mtd, NULL, NULL, NULL, 0);
+	if (err)
+		nand_cleanup(nand_chip);
 
-	return 0;
+	return err;
 }
 
 /**
@@ -1320,9 +1386,13 @@ static int pl353_nand_probe(struct platform_device *pdev)
 static int pl353_nand_remove(struct platform_device *pdev)
 {
 	struct pl353_nand_info *xnand = platform_get_drvdata(pdev);
+	struct nand_chip *chip = &xnand->chip;
+	int ret;
 
 	/* Release resources, unregister device */
-	nand_release(&xnand->chip.mtd);
+	ret = mtd_device_unregister(nand_to_mtd(chip));
+	WARN_ON(ret);
+	nand_cleanup(chip);
 	/* kfree(NULL) is safe */
 	kfree(xnand->parts);
 
