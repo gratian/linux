@@ -182,7 +182,7 @@ static int of_platform_serial_setup(struct platform_device *ofdev,
 		if (of_property_read_string(np, "transceiver", &transceiver)) {
 			dev_warn(&ofdev->dev, "no transceiver property set\n");
 			ret = -EINVAL;
-			goto err_dispose;
+			goto err_unprepare;
 		}
 
 		if (strcmp(transceiver, "RS-485") == 0)
